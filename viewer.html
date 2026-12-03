@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CSV 檢視 - 火箭秤重</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside>
+  <section>
+    <h1>CSV 檢視</h1>
+    <a href="index.html">回到即時秤重</a>
+    <button id="open">開啟 CSV</button>
+    <input id="file" type="file" accept=".csv,text/csv" hidden>
+  </section>
+  <fieldset id="tools" disabled>
+    <section>
+      <h2>結果（保留範圍）</h2>
+      <dl>
+        <dt>峰值</dt><dd id="max"></dd>
+        <dt>平均</dt><dd id="mean"></dd>
+        <dt>時間長度</dt><dd id="length"></dd>
+        <dt>總衝</dt><dd id="impulse"></dd>
+      </dl>
+    </section>
+    <section>
+      <h2>裁剪：拖曳圖上的兩條線，或輸入秒數</h2>
+      <div class="row">
+        <label>起點 <input id="start" type="number" step="any" min="0"></label>
+        <label>終點 <input id="end" type="number" step="any" min="0"></label>
+      </div>
+    </section>
+    <section>
+      <h2>雜訊校正</h2>
+      <select id="smooth" aria-label="雜訊校正方案">
+        <option value="none">不校正</option>
+        <option value="mean">移動平均：最平滑，峰值會變低</option>
+        <option value="median">中位數：去除突波</option>
+        <option value="poly">多項式擬合：保留峰值形狀</option>
+      </select>
+      <label class="row">力度 <input id="smoothLevel" type="range" min="1" max="10"> <output id="smoothText"></output></label>
+    </section>
+    <section>
+      <h2>零點校正</h2>
+      <select id="base" aria-label="零點校正方案">
+        <option value="none">不校正</option>
+        <option value="start">起點歸零：扣掉開頭的讀值</option>
+        <option value="linear">線性漂移：開頭與結尾都歸零</option>
+      </select>
+      <label class="row">力度 <input id="baseLevel" type="range" min="0" max="100" step="5"> <output id="baseText"></output></label>
+    </section>
+    <section>
+      <h2>還原</h2>
+      <div class="row">
+        <button id="undo">復原</button>
+        <button id="redo">重做</button>
+        <button id="reset">全部還原</button>
+      </div>
+    </section>
+    <button id="export">匯出校正後的 CSV</button>
+  </fieldset>
+  <div id="status" role="status">按「開啟 CSV」，或把檔案拖進視窗</div>
+</aside>
+<main>
+  <div class="row">
+    <select id="unit" aria-label="單位"><option>g</option><option>kg</option><option>N</option></select>
+    <label class="row"><input id="showRaw" type="checkbox" checked> <span class="key" style="background:var(--muted)"></span> 原始資料</label>
+    <span class="row"><span class="key" style="background:#3987e5"></span> 校正後</span>
+    <label class="row"><input id="zoom" type="checkbox"> 只顯示保留範圍</label>
+  </div>
+  <div id="chart">
+    <canvas role="img" aria-label="CSV 資料圖"></canvas>
+    <div id="tip" hidden></div>
+  </div>
+</main>
+
+<script src="common.js"></script>
+<script>
+"use strict";
+const UNITS = { g: [1, 2], kg: [1000, 5], N: [1 / G_TO_N, 4] };      // 每單位克數, 小數位數
+const GRAB = 12;                                                     // 裁剪線可拖曳的範圍（px）
+
+// 原始資料讀入後不再修改；所有調整都只是 step 裡的參數，因此都能還原
+let data = null;                          // { name, t, raw, g }
+let steps = [], pos = 0, step = null;     // 操作紀錄、目前位置、畫面上的參數
+let smoothed = { key: "", v: [] };
+let plot = null, mouseX = null, drag = null, queued = false;
+
+// ---------------------------------------------------------------- 讀取
+function parse(text) {
+  const [head, ...lines] = text.replace(/^﻿/, "").split(/\r?\n/);
+  const cols = head.split(",").map(s => s.trim()), it = cols.indexOf("t_s"), ig = cols.indexOf("g"), ir = cols.indexOf("raw");
+  if (it < 0 || ig < 0) throw new Error("缺少 t_s 或 g 欄位，這不是秤重程式錄製的 CSV");
+  const rows = lines.map(l => l.split(",")).filter(c => c.length === cols.length)
+    .map(c => [parseFloat(c[it]), parseFloat(c[ig]), ir < 0 ? "" : c[ir]])
+    .filter(r => Number.isFinite(r[0]) && Number.isFinite(r[1]))
+    .sort((a, b) => a[0] - b[0]);
+  if (rows.length < 2 || rows[0][0] === rows[rows.length - 1][0]) throw new Error("有效資料不足兩筆");
+  return { t: rows.map(r => r[0] - rows[0][0]), g: rows.map(r => r[1]), raw: rows.map(r => r[2]) };
+}
+
+const initial = () => ({ a: 0, b: data.t.length - 1, smooth: "none", smoothLevel: 3, base: "none", baseLevel: 100 });
+
+function load(text, name) {
+  try { data = { name, ...parse(text) }; }
+  catch (e) { say(`無法讀取 ${name}：${e.message}`); return; }
+  steps = [initial()]; pos = 0; step = steps[0];
+  smoothed.key = "";
+  $("tools").disabled = false;
+  say(`${name}，共 ${data.t.length} 筆`);
+  render();
+}
+
+// ---------------------------------------------------------------- 可還原的操作
+function preview(patch) { step = { ...steps[pos], ...patch }; render(); }      // 拖曳中，尚未記錄
+
+function commit(patch) {
+  const next = { ...steps[pos], ...patch };
+  if (JSON.stringify(next) !== JSON.stringify(steps[pos])) { steps = [...steps.slice(0, pos + 1), next]; pos++; }
+  step = steps[pos];
+  render();
+}
+
+function go(d) {
+  if (!steps[pos + d]) return;
+  pos += d; step = steps[pos];
+  render();
+}
+
+// ---------------------------------------------------------------- 校正
+const SMOOTHERS = {
+  mean: (y, a, b) => { let s = 0; for (let j = a; j <= b; j++) s += y[j]; return s / (b - a + 1); },
+  median: (y, a, b) => { const w = y.slice(a, b + 1).sort((p, q) => p - q), m = w.length >> 1; return w.length % 2 ? w[m] : (w[m - 1] + w[m]) / 2; },
+  poly: (y, a, b, i) => {                 // 視窗內最小平方二次擬合，取中心點的值（Savitzky-Golay）
+    let s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, r0 = 0, r1 = 0, r2 = 0;
+    for (let j = a; j <= b; j++) {
+      const x = j - i, x2 = x * x;
+      s0++; s1 += x; s2 += x2; s3 += x2 * x; s4 += x2 * x2; r0 += y[j]; r1 += x * y[j]; r2 += x2 * y[j];
+    }
+    const A = s2 * s4 - s3 * s3, B = s1 * s4 - s2 * s3, C = s1 * s3 - s2 * s2, det = s0 * A - s1 * B + s2 * C;
+    if (Math.abs(det) < 1e-9) return y[i];
+    const w = y.slice(a, b + 1);          // 重量突變處擬合會衝過頭，限制在視窗內的實際讀值
+    return Math.min(Math.max(...w), Math.max(Math.min(...w), (r0 * A - r1 * B + r2 * C) / det));
+  },
+};
+
+function smooth() {
+  const key = `${step.smooth} ${step.smoothLevel}`;
+  if (smoothed.key !== key) {
+    const y = data.g, f = SMOOTHERS[step.smooth], k = step.smoothLevel + (step.smooth === "poly" ? 1 : 0);
+    smoothed = { key, v: f ? y.map((_, i) => f(y, Math.max(0, i - k), Math.min(y.length - 1, i + k), i)) : y };
+  }
+  return smoothed.v;
+}
+
+// 零點以保留範圍頭尾各 5% 的平均為準
+function corrected() {
+  const v = smooth(), { t } = data, { a, b } = step, n = Math.max(1, Math.round((b - a + 1) * 0.05));
+  if (step.base === "none") return v;
+  const avg = (arr, i) => SMOOTHERS.mean(arr, i, i + n - 1);
+  const v0 = avg(v, a), t0 = avg(t, a), t1 = avg(t, b - n + 1);
+  const slope = step.base === "linear" && t1 > t0 ? (avg(v, b - n + 1) - v0) / (t1 - t0) : 0;
+  return v.map((x, i) => x - (v0 + slope * (t[i] - t0)) * step.baseLevel / 100);
+}
+
+// ---------------------------------------------------------------- 畫面
+function render() {
+  if (!data) return;
+  const { t } = data, { a, b } = step;
+  $("start").value = t[a].toFixed(2); $("end").value = t[b].toFixed(2);
+  for (const id of ["smooth", "smoothLevel", "base", "baseLevel"]) $(id).value = step[id];
+  $("smoothText").textContent = step.smoothLevel; $("baseText").textContent = `${step.baseLevel}%`;
+  $("smoothLevel").disabled = step.smooth === "none"; $("baseLevel").disabled = step.base === "none";
+  $("undo").disabled = pos === 0; $("redo").disabled = pos === steps.length - 1;
+  $("reset").disabled = JSON.stringify(step) === JSON.stringify(initial());
+  redraw();
+}
+
+function redraw() {
+  if (queued) return;
+  queued = true;
+  requestAnimationFrame(() => { queued = false; draw(); });
+}
+
+function draw() {
+  const unit = $("unit").value, [per, dec] = UNITS[unit], canvas = document.querySelector("canvas");
+  const opts = { x0: 0, x1: 10, low: 0, high: 1, title: `重量 (${unit})`, xLabel: "時間 (秒)", series: [] };
+  if (!data) { plot = drawChart(canvas, opts); return; }
+
+  const { t, g } = data, { a, b } = step, v = corrected(), fmt = x => `${num(x / per, dec)} ${unit}`;
+  let peak = -Infinity, sum = 0, impulse = 0;
+  for (let i = a; i <= b; i++) {
+    peak = Math.max(peak, v[i]); sum += v[i];
+    if (i > a) impulse += (v[i] + v[i - 1]) / 2 * (t[i] - t[i - 1]) * G_TO_N;
+  }
+  $("max").textContent = fmt(peak); $("mean").textContent = fmt(sum / (b - a + 1));
+  $("length").textContent = `${num(t[b] - t[a], 2)} 秒`; $("impulse").textContent = `${num(impulse, 3)} N·s`;
+
+  const zoom = $("zoom").checked, from = zoom ? a : 0, to = zoom ? b : t.length - 1;
+  const part = arr => arr.slice(from, to + 1), x = part(t), shown = [];
+  if ($("showRaw").checked) shown.push({ t: x, v: part(g).map(y => y / per), color: "#8b949e" });
+  shown.push({ t: x, v: part(v).map(y => y / per), color: LINE });
+  let low = 0, high = 0;
+  for (const s of shown) for (const y of s.v) { low = Math.min(low, y); high = Math.max(high, y); }
+  const pad = (high - low || 1) * 0.05;
+  plot = drawChart(canvas, { ...opts, x0: x[0], x1: x[x.length - 1], low: low < 0 ? low - pad : 0, high: high + pad, series: shown });
+
+  if (!zoom) {                            // 裁掉的部分變暗，並畫出兩條可拖曳的線
+    const { c, L, R, top, bottom, px } = plot, xa = px(t[a]), xb = px(t[b]);
+    c.fillStyle = "rgba(13,17,23,.7)";
+    c.fillRect(L, top, xa - L, bottom - top); c.fillRect(xb, top, R - xb, bottom - top);
+    c.fillStyle = "#e6edf3";
+    for (const h of [xa, xb]) { c.fillRect(h - 1, top, 2, bottom - top); c.fillRect(h - 4, (top + bottom) / 2 - 16, 8, 32); }
+  }
+  const i = drag ? -1 : pick(plot, mouseX, t);
+  showTip(plot, i < 0 ? null : t[i], i < 0 ? "" : `${fmt(v[i])}\n原始 ${fmt(g[i])}\n${t[i].toFixed(2)} 秒`);
+}
+
+// ---------------------------------------------------------------- 事件
+const readFile = async f => { if (f) load(await f.text(), f.name); };
+$("open").onclick = () => $("file").click();
+$("file").onchange = e => { readFile(e.target.files[0]); e.target.value = ""; };     // 清空後可重選同一個檔案
+addEventListener("dragover", e => e.preventDefault());
+addEventListener("drop", e => { e.preventDefault(); readFile(e.dataTransfer.files[0]); });
+
+const trimTo = (edge, i) => edge === "a" ? { a: Math.min(i, steps[pos].b - 1) } : { b: Math.max(i, steps[pos].a + 1) };
+$("start").onchange = () => commit(trimTo("a", nearest(data.t, parseFloat($("start").value) || 0)));
+$("end").onchange = () => commit(trimTo("b", nearest(data.t, parseFloat($("end").value) || 0)));
+for (const id of ["smooth", "base"]) $(id).onchange = () => commit({ [id]: $(id).value });
+for (const id of ["smoothLevel", "baseLevel"]) {
+  $(id).oninput = () => preview({ [id]: Number($(id).value) });
+  $(id).onchange = () => commit({ [id]: Number($(id).value) });
+}
+$("undo").onclick = () => go(-1);
+$("redo").onclick = () => go(1);
+$("reset").onclick = () => commit(initial());
+addEventListener("keydown", e => {
+  if (!(e.ctrlKey || e.metaKey) || e.target.type === "number") return;
+  const key = e.key.toLowerCase();
+  if (key === "z" || key === "y") { e.preventDefault(); go(key === "y" || e.shiftKey ? 1 : -1); }
+});
+$("export").onclick = () => {
+  const v = corrected(), { t, raw, name } = data, out = ["t_s,raw,g,N"];
+  for (let i = step.a; i <= step.b; i++) out.push(`${(t[i] - t[step.a]).toFixed(3)},${raw[i]},${v[i].toFixed(3)},${(v[i] * G_TO_N).toFixed(5)}`);
+  download(name.replace(/\.csv$/i, "") + "_edited.csv", out.join("\n") + "\n");
+  say(`已匯出 ${out.length - 1} 筆，原始檔沒有變動`);
+};
+for (const id of ["unit", "showRaw", "zoom"]) $(id).onchange = redraw;
+
+const box = $("chart"), localX = e => e.clientX - box.getBoundingClientRect().left;
+const handleAt = x => {
+  if (!data || $("zoom").checked) return null;
+  const da = Math.abs(x - plot.px(data.t[step.a])), db = Math.abs(x - plot.px(data.t[step.b]));
+  return Math.min(da, db) > GRAB ? null : da < db ? "a" : "b";
+};
+box.onpointerdown = e => { drag = handleAt(localX(e)); if (drag) box.setPointerCapture(e.pointerId); };
+box.onpointermove = e => {
+  mouseX = localX(e);
+  if (drag) preview(trimTo(drag, nearest(data.t, plot.toTime(mouseX))));
+  else { box.style.cursor = handleAt(mouseX) ? "ew-resize" : ""; redraw(); }
+};
+box.onpointerup = box.onpointercancel = () => { if (drag) { drag = null; commit({ a: step.a, b: step.b }); } };
+box.onpointerleave = () => { mouseX = null; redraw(); };
+new ResizeObserver(redraw).observe(box);
+</script>
+</body>
+</html>

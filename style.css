@@ -1,0 +1,34 @@
+:root { color-scheme: dark; --bg:#0d1117; --panel:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#1f6feb; }
+* { box-sizing: border-box; }
+body { margin:0; min-height:100vh; background:var(--bg); color:var(--fg);
+       font:14px/1.5 "Microsoft JhengHei","PingFang TC",system-ui,sans-serif;
+       display:grid; grid-template-columns:272px minmax(0,1fr); gap:16px; padding:16px; }
+h1, h2 { font-size:13px; font-weight:400; color:var(--muted); margin:0; }
+aside, section { display:flex; flex-direction:column; gap:8px; }
+aside { gap:16px; }
+main { display:flex; flex-direction:column; gap:12px; min-width:0; }
+.row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+button, select, input[type=number] { font:inherit; color:var(--fg); background:var(--panel);
+       border:1px solid var(--border); border-radius:6px; padding:6px 12px; }
+input[type=number] { width:96px; }
+button:hover:enabled { border-color:var(--muted); }
+button:disabled { color:var(--muted); opacity:.6; }
+button[aria-pressed=true] { background:var(--accent); color:#fff; }
+:focus-visible { outline:2px solid #58a6ff; outline-offset:2px; }
+#value { font-size:44px; font-weight:600; line-height:1.1; font-variant-numeric:tabular-nums; white-space:nowrap; }
+#value small { font-size:18px; }
+#newton { font-size:18px; }
+#peak, label { color:var(--muted); }
+a { color:#58a6ff; }
+fieldset { border:0; margin:0; padding:0; min-width:0; display:flex; flex-direction:column; gap:16px; }
+fieldset select { width:100%; }
+dl { display:grid; grid-template-columns:auto 1fr; gap:4px 12px; margin:0; }
+dt { color:var(--muted); }
+dd { margin:0; font-size:16px; font-variant-numeric:tabular-nums; }
+.key { width:16px; height:2px; }
+#status { margin-top:auto; overflow-wrap:anywhere; }
+#chart { position:relative; flex:1; min-height:320px; touch-action:pan-y; }
+canvas { position:absolute; inset:0; width:100%; height:100%; }
+#tip { position:absolute; pointer-events:none; white-space:pre; padding:4px 8px;
+       background:var(--panel); border:1px solid var(--border); border-radius:4px; }
+@media (max-width:800px) { body { grid-template-columns:minmax(0,1fr); } #chart { flex:none; height:60vh; } }

@@ -5,35 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>火箭秤重</title>
 <link rel="icon" href="data:,">
-<style>
-  :root { color-scheme: dark; --bg:#0d1117; --panel:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#1f6feb; }
-  * { box-sizing: border-box; }
-  body { margin:0; min-height:100vh; background:var(--bg); color:var(--fg);
-         font:14px/1.5 "Microsoft JhengHei","PingFang TC",system-ui,sans-serif;
-         display:grid; grid-template-columns:272px minmax(0,1fr); gap:16px; padding:16px; }
-  h1, h2 { font-size:13px; font-weight:400; color:var(--muted); margin:0; }
-  aside, section { display:flex; flex-direction:column; gap:8px; }
-  aside { gap:16px; }
-  main { display:flex; flex-direction:column; gap:12px; min-width:0; }
-  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
-  button, select, input[type=number] { font:inherit; color:var(--fg); background:var(--panel);
-         border:1px solid var(--border); border-radius:6px; padding:6px 12px; }
-  input[type=number] { width:96px; }
-  button:hover:enabled { border-color:var(--muted); }
-  button:disabled { color:var(--muted); opacity:.6; }
-  button[aria-pressed=true] { background:var(--accent); color:#fff; }
-  :focus-visible { outline:2px solid #58a6ff; outline-offset:2px; }
-  #value { font-size:44px; font-weight:600; line-height:1.1; font-variant-numeric:tabular-nums; white-space:nowrap; }
-  #value small { font-size:18px; }
-  #newton { font-size:18px; }
-  #peak, label { color:var(--muted); }
-  #status { margin-top:auto; overflow-wrap:anywhere; }
-  #chart { position:relative; flex:1; min-height:320px; }
-  canvas { position:absolute; inset:0; width:100%; height:100%; }
-  #tip { position:absolute; pointer-events:none; white-space:pre; padding:4px 8px;
-         background:var(--panel); border:1px solid var(--border); border-radius:4px; }
-  @media (max-width:800px) { body { grid-template-columns:minmax(0,1fr); } #chart { flex:none; height:60vh; } }
-</style>
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
 <aside>
@@ -65,6 +37,7 @@
   <section>
     <h2>紀錄</h2>
     <button id="record" aria-pressed="false">開始錄製 CSV</button>
+    <a href="viewer.html">檢視與校正 CSV</a>
   </section>
   <div id="status" role="status">按「連線」，選擇 Arduino 的序列埠</div>
 </aside>
@@ -85,6 +58,7 @@
   </div>
 </main>
 
+<script src="common.js"></script>
 <script>
 "use strict";
 const BAUD = 115200;
@@ -96,13 +70,10 @@ const ZERO_TAU_S = 5.0;          // 空秤自動歸零的時間常數
 const MIN_CAL_COUNTS = 100;      // 校正時讀值變化小於此值，視為秤上沒有東西
 const NO_DATA_S = 10;            // Uno 開機歸零約需 4 秒，超過此時間沒資料就提醒
 const MAX_POINTS = 48000;        // 80 SPS × 10 分鐘
-const G_TO_N = 0.00980665;
 const UNITS = { g: { per: 1, dec: 2 }, kg: { per: 1000, dec: 5 } };   // 內部與 CSV 一律用 g
 const LINE_RE = /^raw: (-?\d+)\tg:/;                                  // Rocket_scales.ino 的輸出格式
 const STORE = "rocket-scale";
 
-const $ = id => document.getElementById(id);
-const say = text => { $("status").textContent = text; };
 const seconds = () => performance.now() / 1000;
 const mean = a => a.reduce((s, v) => s + v, 0) / a.length;
 
@@ -121,7 +92,6 @@ let mouseX = null, queued = false;
 const unit = () => UNITS[$("unit").value];
 const paused = () => $("pause").getAttribute("aria-pressed") === "true";
 const avgCount = () => Math.min(100, Math.max(1, Math.round(+$("avg").value) || 1));
-const num = (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 const fmt = g => num(g / unit().per, unit().dec);
 const newton = g => num(g * G_TO_N, 4);
 
@@ -188,7 +158,10 @@ function addSample(t, raw) {
   T.push(t); G.push(g);
   if (T.length > MAX_POINTS * 1.2) { T = T.slice(-MAX_POINTS); G = G.slice(-MAX_POINTS); }
   peak = peak === null ? g : Math.max(peak, g);
-  if (csv) csv.push(`${t.toFixed(3)},${raw},${g.toFixed(3)},${(g * G_TO_N).toFixed(5)}`);
+  if (csv) {                                   // 存未平均的值，平滑留到檢視 CSV 時再做才能還原
+    const one = (raw - offset) / cal;
+    csv.push(`${t.toFixed(3)},${raw},${one.toFixed(3)},${(one * G_TO_N).toFixed(5)}`);
+  }
   redraw();
 }
 
@@ -238,11 +211,8 @@ function toggleRecord() {
 function stopRecord() {
   if (!csv) return;
   const d = new Date(), p = v => String(v).padStart(2, "0");
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([csv.join("\n") + "\n"], { type: "text/csv" }));
-  a.download = `scale_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.csv`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  download(`scale_${stamp}.csv`, csv.join("\n") + "\n");
   csv = null;
   $("record").textContent = "開始錄製 CSV";
   $("record").setAttribute("aria-pressed", "false");
@@ -280,20 +250,6 @@ function redraw() {
   requestAnimationFrame(() => { queued = false; draw(); });
 }
 
-function ticks(a, b, count) {
-  const rough = (b - a) / count, p = 10 ** Math.floor(Math.log10(rough));
-  const step = [1, 2, 5, 10].find(m => m * p >= rough) * p;
-  const dec = Math.max(0, -Math.floor(Math.log10(step) + 1e-9)), out = [];
-  for (let i = Math.ceil(a / step - 1e-9); i * step <= b + step * 1e-9; i++) out.push([i * step, (i * step).toFixed(dec)]);
-  return out;
-}
-
-function nearest(a, x) {
-  let lo = 0, hi = a.length - 1;
-  while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] < x) lo = mid + 1; else hi = mid; }
-  return lo > 0 && x - a[lo - 1] < a[lo] - x ? lo - 1 : lo;
-}
-
 function draw() {
   const u = $("unit").value, last = G.length ? G[G.length - 1] : null;
   $("value").textContent = last === null ? "-- " : fmt(last) + " ";
@@ -308,43 +264,13 @@ function draw() {
     view = { t: T.slice(start), g: G.slice(start), x0: Math.max(0, end - span), x1: Math.max(span, end) };
   }
 
-  const canvas = document.querySelector("canvas"), c = canvas.getContext("2d");
-  const W = canvas.clientWidth, H = canvas.clientHeight, dpr = devicePixelRatio;
-  canvas.width = W * dpr; canvas.height = H * dpr;       // 設定大小同時清空畫布
-  c.scale(dpr, dpr);
-  const [low, high] = settings.limits[u], L = 56, R = W - 12, top = 32, bottom = H - 44;
-  const px = t => L + (t - view.x0) / (view.x1 - view.x0) * (R - L);
-  const py = v => bottom - (v - low) / (high - low) * (bottom - top);
-  const line = (x0, y0, x1, y1, color) => {
-    c.strokeStyle = color; c.lineWidth = 1; c.beginPath(); c.moveTo(x0, y0); c.lineTo(x1, y1); c.stroke();
-  };
-  const css = getComputedStyle(document.documentElement), color = n => css.getPropertyValue(n);
-  c.font = "12px system-ui, sans-serif"; c.textBaseline = "middle";
-
-  c.fillStyle = color("--muted"); c.textAlign = "right";
-  for (const [v, label] of ticks(low, high, 8)) { line(L, py(v), R, py(v), "#21262d"); c.fillText(label, L - 8, py(v)); }
-  c.textAlign = "center";
-  for (const [t, label] of ticks(view.x0, view.x1, Math.max(2, W / 120))) c.fillText(label, px(t), bottom + 14);
-  c.fillText("連線後時間 (秒)", (L + R) / 2, H - 10);
-  c.fillStyle = color("--fg"); c.fillText(`重量 (${u})`, (L + R) / 2, 12);
-  if (low <= 0 && high >= 0) line(L, py(0), R, py(0), color("--muted"));
-
-  c.save();
-  c.beginPath(); c.rect(L, top, R - L, bottom - top); c.clip();
-  c.strokeStyle = "#3987e5"; c.lineWidth = 2; c.lineJoin = "round"; c.beginPath();
-  view.t.forEach((t, i) => c.lineTo(px(t), py(view.g[i] / UNITS[u].per)));
-  c.stroke();
-  c.restore();
-
-  const tip = $("tip");
-  tip.hidden = mouseX === null || !view.t.length || mouseX < L || mouseX > R;
-  if (!tip.hidden) {
-    const i = nearest(view.t, view.x0 + (mouseX - L) / (R - L) * (view.x1 - view.x0)), x = px(view.t[i]);
-    line(x, top, x, bottom, color("--muted"));
-    tip.textContent = `${fmt(view.g[i])} ${u}\n${newton(view.g[i])} N\n${view.t[i].toFixed(2)} 秒`;
-    tip.style.top = `${top}px`;
-    tip.style.left = `${x > (L + R) / 2 ? x - tip.offsetWidth : x}px`;
-  }
+  const [low, high] = settings.limits[u], k = UNITS[u].per;
+  const plot = drawChart(document.querySelector("canvas"), {
+    x0: view.x0, x1: view.x1, low, high, title: `重量 (${u})`, xLabel: "連線後時間 (秒)",
+    series: [{ t: view.t, v: view.g.map(g => g / k), color: LINE }],
+  });
+  const i = pick(plot, mouseX, view.t);
+  showTip(plot, i < 0 ? null : view.t[i], i < 0 ? "" : `${fmt(view.g[i])} ${u}\n${newton(view.g[i])} N\n${view.t[i].toFixed(2)} 秒`);
 }
 
 // ---------------------------------------------------------------- 事件
