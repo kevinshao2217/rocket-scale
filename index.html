@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>火箭秤重</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --bg:#0d1117; --panel:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#1f6feb; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--fg);
+         font:14px/1.5 "Microsoft JhengHei","PingFang TC",system-ui,sans-serif;
+         display:grid; grid-template-columns:272px minmax(0,1fr); gap:16px; padding:16px; }
+  h1, h2 { font-size:13px; font-weight:400; color:var(--muted); margin:0; }
+  aside, section { display:flex; flex-direction:column; gap:8px; }
+  aside { gap:16px; }
+  main { display:flex; flex-direction:column; gap:12px; min-width:0; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  button, select, input[type=number] { font:inherit; color:var(--fg); background:var(--panel);
+         border:1px solid var(--border); border-radius:6px; padding:6px 12px; }
+  input[type=number] { width:96px; }
+  button:hover:enabled { border-color:var(--muted); }
+  button:disabled { color:var(--muted); opacity:.6; }
+  button[aria-pressed=true] { background:var(--accent); color:#fff; }
+  :focus-visible { outline:2px solid #58a6ff; outline-offset:2px; }
+  #value { font-size:44px; font-weight:600; line-height:1.1; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  #value small { font-size:18px; }
+  #newton { font-size:18px; }
+  #peak, label { color:var(--muted); }
+  #status { margin-top:auto; overflow-wrap:anywhere; }
+  #chart { position:relative; flex:1; min-height:320px; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; }
+  #tip { position:absolute; pointer-events:none; white-space:pre; padding:4px 8px;
+         background:var(--panel); border:1px solid var(--border); border-radius:4px; }
+  @media (max-width:800px) { body { grid-template-columns:minmax(0,1fr); } #chart { flex:none; height:60vh; } }
+</style>
+</head>
+<body>
+<aside>
+  <section>
+    <h1>火箭秤重</h1>
+    <div id="value"></div>
+    <div id="newton"></div>
+    <div id="peak"></div>
+  </section>
+  <section>
+    <h2>連線</h2>
+    <button id="connect">連線</button>
+  </section>
+  <section>
+    <h2>秤重</h2>
+    <button id="tare">歸零</button>
+    <label class="row">讀值平均 <input id="avg" type="number" min="1" max="100" value="20"> 筆</label>
+    <label class="row"><input id="autozero" type="checkbox" checked> 空秤自動歸零</label>
+  </section>
+  <section>
+    <h2>校正：先歸零，放上砝碼，再按校正</h2>
+    <div class="row">
+      <input id="known" type="number" min="0" step="any" value="1000" aria-label="砝碼重量">
+      <span class="unit"></span>
+      <button id="calibrate">校正</button>
+    </div>
+    <label class="row">CAL <input id="calvalue" type="number" step="any"> counts/g</label>
+  </section>
+  <section>
+    <h2>紀錄</h2>
+    <button id="record" aria-pressed="false">開始錄製 CSV</button>
+  </section>
+  <div id="status" role="status">按「連線」，選擇 Arduino 的序列埠</div>
+</aside>
+<main>
+  <div class="row">
+    <select id="span" aria-label="時間範圍">
+      <option value="30">30 秒</option><option value="120">2 分鐘</option><option value="600">10 分鐘</option>
+    </select>
+    <select id="unit" aria-label="單位"><option>g</option><option>kg</option></select>
+    <label>下限 <input id="low" type="number" step="any"></label>
+    <label>上限 <input id="high" type="number" step="any"></label>
+    <button id="pause" aria-pressed="false">暫停畫面</button>
+    <button id="clear">清除圖表與峰值</button>
+  </div>
+  <div id="chart">
+    <canvas role="img" aria-label="重量隨時間變化圖"></canvas>
+    <div id="tip" hidden></div>
+  </div>
+</main>
+
+<script>
+"use strict";
+const BAUD = 115200;
+const DEFAULT_CAL = 101.24;      // counts per gram，這台秤（20 kg 荷重元）的校正值
+const N_MEAN = 40;               // 歸零 / 校正取平均的筆數（10 SPS 約 4 秒）
+const STEP_G = 1.0;              // 變化超過此值視為重量真的改變，平均重新開始
+const ZERO_BAND_G = 0.5;         // 空秤自動歸零：讀值在此範圍內視為空秤
+const ZERO_TAU_S = 5.0;          // 空秤自動歸零的時間常數
+const MIN_CAL_COUNTS = 100;      // 校正時讀值變化小於此值，視為秤上沒有東西
+const NO_DATA_S = 10;            // Uno 開機歸零約需 4 秒，超過此時間沒資料就提醒
+const MAX_POINTS = 48000;        // 80 SPS × 10 分鐘
+const G_TO_N = 0.00980665;
+const UNITS = { g: { per: 1, dec: 2 }, kg: { per: 1000, dec: 5 } };   // 內部與 CSV 一律用 g
+const LINE_RE = /^raw: (-?\d+)\tg:/;                                  // Rocket_scales.ino 的輸出格式
+const STORE = "rocket-scale";
+
+const $ = id => document.getElementById(id);
+const say = text => { $("status").textContent = text; };
+const seconds = () => performance.now() / 1000;
+const mean = a => a.reduce((s, v) => s + v, 0) / a.length;
+
+const settings = { cal: null, limits: { g: [-1, 20], kg: [-0.05, 1] } };   // 圖表上下限，各單位獨立
+try { Object.assign(settings, JSON.parse(localStorage.getItem(STORE))); } catch {}
+const save = () => { try { localStorage.setItem(STORE, JSON.stringify(settings)); } catch {} };
+
+let cal = settings.cal || DEFAULT_CAL;
+let port = null, reader = null, closing = false;
+let offset = null, job = null;                 // job = { done, values }：歸零或校正進行中
+let t0 = 0, lastRx = 0, peak = null, csv = null;
+let recent = [], T = [], G = [];
+let view = { t: [], g: [], x0: 0, x1: 30 };    // 畫面上的資料；暫停時不更新
+let mouseX = null, queued = false;
+
+const unit = () => UNITS[$("unit").value];
+const paused = () => $("pause").getAttribute("aria-pressed") === "true";
+const avgCount = () => Math.min(100, Math.max(1, Math.round(+$("avg").value) || 1));
+const num = (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+const fmt = g => num(g / unit().per, unit().dec);
+const newton = g => num(g * G_TO_N, 4);
+
+// ---------------------------------------------------------------- 連線
+async function connect() {
+  let p;
+  try { p = await navigator.serial.requestPort(); }
+  catch (e) { if (e.name !== "NotFoundError") say(`無法選擇序列埠：${e.message}`); return; }   // NotFoundError = 使用者取消
+  try { await p.open({ baudRate: BAUD }); }
+  catch (e) { say(`無法開啟序列埠，請先關閉 Arduino IDE 的序列埠監控視窗或桌面版程式。（${e.message}）`); return; }
+  port = p; closing = false; offset = null; recent = [];
+  t0 = lastRx = seconds();
+  clearData();
+  startJob(finishTare, "等待資料並自動歸零，秤上請保持淨空");
+  readLoop(p);
+}
+
+async function readLoop(p) {
+  const decoder = new TextDecoder();
+  let pending = "", error = "";
+  while (p.readable && !closing) {             // 雜訊等非致命錯誤後 readable 仍在，可繼續讀
+    reader = p.readable.getReader();
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const lines = (pending + decoder.decode(value, { stream: true })).split("\n");
+        pending = lines.pop();
+        const now = seconds();
+        for (const line of lines) {
+          const m = LINE_RE.exec(line);
+          if (m) { lastRx = now; addSample(now - t0, Number(m[1])); }
+        }
+      }
+    } catch (e) { error = e.message; }
+    finally { reader.releaseLock(); }
+  }
+  try { await p.close(); } catch {}            // 已拔除時 close 會失敗，可忽略
+  port = job = null;
+  say(closing ? "已中斷連線" : `連線中斷：${error}`);
+  stopRecord();
+  updateButtons();
+}
+
+function addSample(t, raw) {
+  if (job) {
+    job.values.push(raw);
+    if (job.values.length === N_MEAN) {
+      const { done, values } = job;
+      job = null;
+      done(mean(values));
+      updateButtons();
+    }
+  }
+  if (offset === null) return;
+  if (recent.length && Math.abs(raw - mean(recent)) > STEP_G * Math.abs(cal)) recent = [];
+  recent.push(raw);
+  const n = avgCount();
+  if (recent.length > n) recent = recent.slice(-n);
+  const m = mean(recent), g = (m - offset) / cal;
+  // 錄製、歸零、校正期間不動 offset，以免資料基準改變
+  if ($("autozero").checked && T.length && !csv && !job && Math.abs(g) < ZERO_BAND_G && recent.length === n)
+    offset += (m - offset) * Math.min(1, (t - T[T.length - 1]) / ZERO_TAU_S);
+  T.push(t); G.push(g);
+  if (T.length > MAX_POINTS * 1.2) { T = T.slice(-MAX_POINTS); G = G.slice(-MAX_POINTS); }
+  peak = peak === null ? g : Math.max(peak, g);
+  if (csv) csv.push(`${t.toFixed(3)},${raw},${g.toFixed(3)},${(g * G_TO_N).toFixed(5)}`);
+  redraw();
+}
+
+// ---------------------------------------------------------------- 歸零 / 校正
+function startJob(done, text) { job = { done, values: [] }; say(text); updateButtons(); }
+
+function finishTare(m) {
+  offset = m; peak = null;
+  say(settings.cal ? "已歸零" : "已歸零。使用預設校正值，換過荷重元請先用砝碼校正");
+}
+
+function calibrate() {
+  const grams = Number($("known").value) * unit().per;
+  if (!(grams > 0)) { say("請先輸入砝碼重量"); return; }
+  startJob(m => {
+    const net = m - offset;
+    if (Math.abs(net) < MIN_CAL_COUNTS) { say("校正失敗：讀值幾乎沒有變化，確認砝碼已放上"); return; }
+    setCal(net / grams);
+    say(`校正完成並已儲存在這個瀏覽器，CAL = ${cal.toFixed(3)}`);
+  }, "校正中，請勿碰觸");
+}
+
+function setCal(value) {
+  settings.cal = cal = value;
+  save();
+  showCal();
+  clearData();                                 // 舊資料是用舊校正值算的
+}
+
+function showCal() { $("calvalue").value = Number(cal.toFixed(3)); }
+
+function changeCal() {
+  const value = parseFloat($("calvalue").value);
+  if (value) { setCal(value); say(`已套用並儲存 CAL = ${value}`); }
+  else { say("CAL 必須是不為 0 的數字，已還原"); showCal(); }
+}
+
+// ---------------------------------------------------------------- 錄製
+function toggleRecord() {
+  if (csv) { stopRecord(); return; }
+  csv = ["t_s,raw,g,N"];
+  $("record").textContent = "停止並下載 CSV";
+  $("record").setAttribute("aria-pressed", "true");
+  say("錄製中，停止後會下載檔案");
+}
+
+function stopRecord() {
+  if (!csv) return;
+  const d = new Date(), p = v => String(v).padStart(2, "0");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv.join("\n") + "\n"], { type: "text/csv" }));
+  a.download = `scale_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  csv = null;
+  $("record").textContent = "開始錄製 CSV";
+  $("record").setAttribute("aria-pressed", "false");
+}
+
+// ---------------------------------------------------------------- 畫面
+function updateButtons() {
+  const ready = port !== null && offset !== null;
+  $("connect").textContent = port ? "中斷連線" : "連線";
+  $("tare").disabled = $("calibrate").disabled = !ready || job !== null;
+  $("record").disabled = !ready;
+}
+
+function clearData() {
+  T = []; G = []; peak = null;
+  view = { t: [], g: [], x0: 0, x1: Number($("span").value) };
+  redraw();
+}
+
+function showLimits() {
+  [$("low").value, $("high").value] = settings.limits[$("unit").value];
+  document.querySelectorAll(".unit").forEach(e => { e.textContent = $("unit").value; });
+}
+
+function changeLimits() {
+  const low = parseFloat($("low").value), high = parseFloat($("high").value);
+  if (low < high) { settings.limits[$("unit").value] = [low, high]; save(); }
+  else { say("圖表下限必須小於上限，已還原"); showLimits(); }
+  redraw();
+}
+
+function redraw() {
+  if (queued) return;
+  queued = true;
+  requestAnimationFrame(() => { queued = false; draw(); });
+}
+
+function ticks(a, b, count) {
+  const rough = (b - a) / count, p = 10 ** Math.floor(Math.log10(rough));
+  const step = [1, 2, 5, 10].find(m => m * p >= rough) * p;
+  const dec = Math.max(0, -Math.floor(Math.log10(step) + 1e-9)), out = [];
+  for (let i = Math.ceil(a / step - 1e-9); i * step <= b + step * 1e-9; i++) out.push([i * step, (i * step).toFixed(dec)]);
+  return out;
+}
+
+function nearest(a, x) {
+  let lo = 0, hi = a.length - 1;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] < x) lo = mid + 1; else hi = mid; }
+  return lo > 0 && x - a[lo - 1] < a[lo] - x ? lo - 1 : lo;
+}
+
+function draw() {
+  const u = $("unit").value, last = G.length ? G[G.length - 1] : null;
+  $("value").textContent = last === null ? "-- " : fmt(last) + " ";
+  $("value").append(Object.assign(document.createElement("small"), { textContent: u }));
+  $("newton").textContent = `${last === null ? "--" : newton(last)} N`;
+  $("peak").textContent = peak === null ? `峰值 -- ${u}` : `峰值 ${fmt(peak)} ${u} / ${newton(peak)} N`;
+
+  if (!paused() && T.length) {
+    const span = Number($("span").value), end = T[T.length - 1];
+    let start = nearest(T, end - span);
+    if (T[start] < end - span) start++;
+    view = { t: T.slice(start), g: G.slice(start), x0: Math.max(0, end - span), x1: Math.max(span, end) };
+  }
+
+  const canvas = document.querySelector("canvas"), c = canvas.getContext("2d");
+  const W = canvas.clientWidth, H = canvas.clientHeight, dpr = devicePixelRatio;
+  canvas.width = W * dpr; canvas.height = H * dpr;       // 設定大小同時清空畫布
+  c.scale(dpr, dpr);
+  const [low, high] = settings.limits[u], L = 56, R = W - 12, top = 32, bottom = H - 44;
+  const px = t => L + (t - view.x0) / (view.x1 - view.x0) * (R - L);
+  const py = v => bottom - (v - low) / (high - low) * (bottom - top);
+  const line = (x0, y0, x1, y1, color) => {
+    c.strokeStyle = color; c.lineWidth = 1; c.beginPath(); c.moveTo(x0, y0); c.lineTo(x1, y1); c.stroke();
+  };
+  const css = getComputedStyle(document.documentElement), color = n => css.getPropertyValue(n);
+  c.font = "12px system-ui, sans-serif"; c.textBaseline = "middle";
+
+  c.fillStyle = color("--muted"); c.textAlign = "right";
+  for (const [v, label] of ticks(low, high, 8)) { line(L, py(v), R, py(v), "#21262d"); c.fillText(label, L - 8, py(v)); }
+  c.textAlign = "center";
+  for (const [t, label] of ticks(view.x0, view.x1, Math.max(2, W / 120))) c.fillText(label, px(t), bottom + 14);
+  c.fillText("連線後時間 (秒)", (L + R) / 2, H - 10);
+  c.fillStyle = color("--fg"); c.fillText(`重量 (${u})`, (L + R) / 2, 12);
+  if (low <= 0 && high >= 0) line(L, py(0), R, py(0), color("--muted"));
+
+  c.save();
+  c.beginPath(); c.rect(L, top, R - L, bottom - top); c.clip();
+  c.strokeStyle = "#3987e5"; c.lineWidth = 2; c.lineJoin = "round"; c.beginPath();
+  view.t.forEach((t, i) => c.lineTo(px(t), py(view.g[i] / UNITS[u].per)));
+  c.stroke();
+  c.restore();
+
+  const tip = $("tip");
+  tip.hidden = mouseX === null || !view.t.length || mouseX < L || mouseX > R;
+  if (!tip.hidden) {
+    const i = nearest(view.t, view.x0 + (mouseX - L) / (R - L) * (view.x1 - view.x0)), x = px(view.t[i]);
+    line(x, top, x, bottom, color("--muted"));
+    tip.textContent = `${fmt(view.g[i])} ${u}\n${newton(view.g[i])} N\n${view.t[i].toFixed(2)} 秒`;
+    tip.style.top = `${top}px`;
+    tip.style.left = `${x > (L + R) / 2 ? x - tip.offsetWidth : x}px`;
+  }
+}
+
+// ---------------------------------------------------------------- 事件
+$("connect").onclick = async () => {
+  $("connect").disabled = true;
+  if (port) { closing = true; await reader.cancel().catch(() => {}); } else await connect();
+  $("connect").disabled = false;
+};
+$("tare").onclick = () => startJob(finishTare, "歸零中，請勿碰觸");
+$("calibrate").onclick = calibrate;
+$("record").onclick = toggleRecord;
+$("clear").onclick = clearData;
+$("pause").onclick = () => {
+  const on = !paused();
+  $("pause").setAttribute("aria-pressed", on);
+  $("pause").textContent = on ? "繼續" : "暫停畫面";
+  redraw();
+};
+$("span").onchange = redraw;
+$("low").onchange = $("high").onchange = changeLimits;
+$("calvalue").onchange = changeCal;
+let per = 1;
+$("unit").onchange = () => {
+  $("known").value = Number((Number($("known").value) * per / unit().per).toPrecision(12));
+  per = unit().per;
+  showLimits();
+  redraw();
+};
+const canvasBox = $("chart");
+canvasBox.onpointermove = e => { mouseX = e.clientX - canvasBox.getBoundingClientRect().left; redraw(); };
+canvasBox.onpointerleave = () => { mouseX = null; redraw(); };
+new ResizeObserver(redraw).observe(canvasBox);
+addEventListener("beforeunload", e => { if (csv) e.preventDefault(); });    // 錄製中關閉分頁會遺失資料
+setInterval(() => {
+  if (port && seconds() - lastRx > NO_DATA_S) {
+    lastRx = seconds();
+    say("沒有收到秤重資料，確認板子燒的是 Rocket_scales.ino，以及 HX711 接線");
+  }
+}, 1000);
+
+$("unit").value = "g";                         // 避免瀏覽器重新整理後保留舊選項
+showLimits();
+showCal();
+updateButtons();
+if (!("serial" in navigator)) {
+  $("connect").disabled = true;
+  say("這個瀏覽器不支援連接 Arduino，請改用電腦版 Chrome 或 Edge");
+}
+</script>
+</body>
+</html>
