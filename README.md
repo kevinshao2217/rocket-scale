@@ -1,8 +1,6 @@
-# 火箭秤重
+# HX711推力
 
-用 Arduino Uno、HX711 和荷重元量重量與推力。打開網頁就能連線，不用安裝程式。
-
-**直接使用：https://kevinshao2217.github.io/rocket-scale/**
+**https://kevinshao2217.github.io/rocket-scale/**
 
 ![CSV 檢視頁（模擬資料）](screenshot.png)
 
