@@ -59,7 +59,11 @@
         <button id="reset">全部還原</button>
       </div>
     </section>
-    <button id="export">匯出校正後的 CSV</button>
+    <section>
+      <h2>匯出保留範圍</h2>
+      <button id="exportChart">推力圖 (PNG)</button>
+      <button id="export">CSV</button>
+    </section>
   </fieldset>
   <div id="status" role="status">按「開啟 CSV」，或把檔案拖進視窗</div>
 </aside>
@@ -236,7 +240,35 @@ function draw() {
   showTip(plot, i < 0 ? null : t[i], i < 0 ? "" : `${fmt(v[i])}\n原始 ${fmt(g[i])}\n${t[i].toFixed(2)} 秒`);
 }
 
+// ---------------------------------------------------------------- 推力圖
+function exportChart() {
+  const { a, b } = step, t = data.t.slice(a, b + 1).map(x => x - data.t[a]), f = corrected().slice(a, b + 1).map(g => g * G_TO_N);
+  const peak = f.reduce((m, y) => Math.max(m, y)), low = f.reduce((m, y) => Math.min(m, y), 0);
+  const on = f.findIndex(y => y >= peak * 0.05), off = f.findLastIndex(y => y >= peak * 0.05);   // 推力達峰值 5% 以上視為燃燒中
+  if (!(peak > 0 && off > on)) { say("保留範圍內沒有推力，無法匯出推力圖"); return; }
+  let impulse = 0;
+  for (let i = on + 1; i <= off; i++) impulse += (f[i] + f[i - 1]) / 2 * (t[i] - t[i - 1]);
+  const burn = t[off] - t[on], canvas = document.createElement("canvas");
+  const { c, L, R } = drawChart(canvas, {
+    x0: 0, x1: t[t.length - 1], low: low * 1.05, high: peak * 1.05, title: "", xLabel: "時間 (秒)", series: [{ t, v: f, color: "#1f6feb" }],
+    W: 1000, H: 600, dpr: 2, top: 112, colors: { bg: "#ffffff", grid: "#e1e4e8", muted: "#57606a", fg: "#1f2328" },
+  });
+  c.fillStyle = "#1f2328"; c.textAlign = "left"; c.font = "600 24px system-ui, sans-serif"; c.fillText("火箭推力圖", L, 28);
+  const stats = [["最大推力", peak, "N"], ["平均推力", impulse / burn, "N"], ["燃燒時間", burn, "秒"], ["總衝", impulse, "N·s"]];
+  stats.forEach(([label, value, unit], i) => {
+    const x = L + (R - L) / 4 * i;
+    c.fillStyle = "#57606a"; c.font = "13px system-ui, sans-serif"; c.fillText(label, x, 58);
+    c.fillStyle = "#1f2328"; c.font = "600 18px system-ui, sans-serif"; c.fillText(`${num(value, 2)} ${unit}`, x, 79);
+  });
+  c.fillStyle = "#57606a"; c.font = "12px system-ui, sans-serif"; c.textAlign = "right"; c.fillText("推力 (N)", L - 4, 100);
+  canvas.toBlob(png => {
+    download(data.name.replace(/\.csv$/i, "") + "_thrust.png", png, "image/png");
+    say("已匯出推力圖");
+  });
+}
+
 // ---------------------------------------------------------------- 事件
+$("exportChart").onclick = exportChart;
 const readFile = async f => { if (f) load(await f.text(), f.name); };
 $("open").onclick = () => $("file").click();
 $("file").onchange = e => { readFile(e.target.files[0]); e.target.value = ""; };     // 清空後可重選同一個檔案

@@ -8,9 +8,9 @@ const $ = id => document.getElementById(id);
 const say = text => { $("status").textContent = text; };
 const num = (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 
-function download(name, text) {
+function download(name, content, type = "text/csv") {
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
+  a.href = URL.createObjectURL(new Blob([content], { type }));
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
@@ -32,25 +32,27 @@ function nearest(a, x) {
 }
 
 // 畫座標軸與折線，回傳座標換算供提示框與拖曳使用
-function drawChart(canvas, { x0, x1, low, high, title, xLabel, series }) {
-  const c = canvas.getContext("2d"), W = canvas.clientWidth, H = canvas.clientHeight, dpr = devicePixelRatio;
+function drawChart(canvas, { x0, x1, low, high, title, xLabel, series, top = 32,
+                             W = canvas.clientWidth, H = canvas.clientHeight, dpr = devicePixelRatio, colors }) {
+  const css = getComputedStyle(document.documentElement), c = canvas.getContext("2d");
+  const { grid, muted, fg, bg } = colors || { grid: "#21262d", muted: css.getPropertyValue("--muted"), fg: css.getPropertyValue("--fg") };
   canvas.width = W * dpr; canvas.height = H * dpr;       // 設定大小同時清空畫布
   c.scale(dpr, dpr);
-  const L = 56, R = W - 12, top = 32, bottom = H - 44;
+  if (bg) { c.fillStyle = bg; c.fillRect(0, 0, W, H); }
+  const L = 56, R = W - 12, bottom = H - 44;
   const px = t => L + (t - x0) / (x1 - x0) * (R - L);
   const py = v => bottom - (v - low) / (high - low) * (bottom - top);
   const line = (xa, ya, xb, yb, color) => {
     c.strokeStyle = color; c.lineWidth = 1; c.beginPath(); c.moveTo(xa, ya); c.lineTo(xb, yb); c.stroke();
   };
-  const css = getComputedStyle(document.documentElement), muted = css.getPropertyValue("--muted");
   c.font = "12px system-ui, sans-serif"; c.textBaseline = "middle";
 
   c.fillStyle = muted; c.textAlign = "right";
-  for (const [v, label] of ticks(low, high, 8)) { line(L, py(v), R, py(v), "#21262d"); c.fillText(label, L - 8, py(v)); }
+  for (const [v, label] of ticks(low, high, 8)) { line(L, py(v), R, py(v), grid); c.fillText(label, L - 8, py(v)); }
   c.textAlign = "center";
   for (const [t, label] of ticks(x0, x1, Math.max(2, W / 120))) c.fillText(label, px(t), bottom + 14);
   c.fillText(xLabel, (L + R) / 2, H - 10);
-  c.fillStyle = css.getPropertyValue("--fg"); c.fillText(title, (L + R) / 2, 12);
+  c.fillStyle = fg; c.fillText(title, (L + R) / 2, 12);
   if (low <= 0 && high >= 0) line(L, py(0), R, py(0), muted);
 
   c.save();
