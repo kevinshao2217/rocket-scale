@@ -68,7 +68,10 @@
     <select id="unit" aria-label="單位"><option>g</option><option>kg</option><option>N</option></select>
     <label class="row"><input id="showRaw" type="checkbox" checked> <span class="key" style="background:var(--muted)"></span> 原始資料</label>
     <span class="row"><span class="key" style="background:#3987e5"></span> 校正後</span>
-    <label class="row"><input id="zoom" type="checkbox"> 只顯示保留範圍</label>
+    <button id="zoomIn">放大</button>
+    <button id="zoomOut">縮小</button>
+    <button id="zoomKept">看保留範圍</button>
+    <button id="zoomAll">顯示全部</button>
   </div>
   <div id="chart">
     <canvas role="img" aria-label="CSV 資料圖"></canvas>
@@ -86,6 +89,7 @@ const GRAB = 12;                                                     // 裁剪�
 let data = null;                          // { name, t, raw, g }
 let steps = [], pos = 0, step = null;     // 操作紀錄、目前位置、畫面上的參數
 let smoothed = { key: "", v: [] };
+let view = [0, 10];                       // 畫面上的時間範圍，不影響資料
 let plot = null, mouseX = null, drag = null, queued = false;
 
 // ---------------------------------------------------------------- 讀取
@@ -108,6 +112,7 @@ function load(text, name) {
   catch (e) { say(`無法讀取 ${name}：${e.message}`); return; }
   steps = [initial()]; pos = 0; step = steps[0];
   smoothed.key = "";
+  view = [0, data.t[data.t.length - 1]];
   $("tools").disabled = false;
   say(`${name}，共 ${data.t.length} 筆`);
   render();
@@ -165,6 +170,20 @@ function corrected() {
   return v.map((x, i) => x - (v0 + slope * (t[i] - t0)) * step.baseLevel / 100);
 }
 
+// ---------------------------------------------------------------- 縮放
+function zoomTo(x0, x1) {
+  if (!data) return;
+  const all = data.t[data.t.length - 1], span = Math.min(all, Math.max(x1 - x0, all / data.t.length * 5));   // 最多放大到約 5 筆
+  const from = Math.min(all - span, Math.max(0, x0));
+  view = [from, from + span];
+  redraw();
+}
+
+// k < 1 放大，k > 1 縮小；center 的時間點在畫面上不動
+function zoomBy(k, center = (view[0] + view[1]) / 2) {
+  zoomTo(center - (center - view[0]) * k, center + (view[1] - center) * k);
+}
+
 // ---------------------------------------------------------------- 畫面
 function render() {
   if (!data) return;
@@ -198,22 +217,21 @@ function draw() {
   $("max").textContent = fmt(peak); $("mean").textContent = fmt(sum / (b - a + 1));
   $("length").textContent = `${num(t[b] - t[a], 2)} 秒`; $("impulse").textContent = `${num(impulse, 3)} N·s`;
 
-  const zoom = $("zoom").checked, from = zoom ? a : 0, to = zoom ? b : t.length - 1;
+  const from = Math.max(0, nearest(t, view[0]) - 1), to = Math.min(t.length - 1, nearest(t, view[1]) + 1);
   const part = arr => arr.slice(from, to + 1), x = part(t), shown = [];
   if ($("showRaw").checked) shown.push({ t: x, v: part(g).map(y => y / per), color: "#8b949e" });
   shown.push({ t: x, v: part(v).map(y => y / per), color: LINE });
-  let low = 0, high = 0;
+  let low = Infinity, high = -Infinity;
   for (const s of shown) for (const y of s.v) { low = Math.min(low, y); high = Math.max(high, y); }
   const pad = (high - low || 1) * 0.05;
-  plot = drawChart(canvas, { ...opts, x0: x[0], x1: x[x.length - 1], low: low < 0 ? low - pad : 0, high: high + pad, series: shown });
+  plot = drawChart(canvas, { ...opts, x0: view[0], x1: view[1], low: low - pad, high: high + pad, series: shown });
 
-  if (!zoom) {                            // 裁掉的部分變暗，並畫出兩條可拖曳的線
-    const { c, L, R, top, bottom, px } = plot, xa = px(t[a]), xb = px(t[b]);
-    c.fillStyle = "rgba(13,17,23,.7)";
-    c.fillRect(L, top, xa - L, bottom - top); c.fillRect(xb, top, R - xb, bottom - top);
-    c.fillStyle = "#e6edf3";
-    for (const h of [xa, xb]) { c.fillRect(h - 1, top, 2, bottom - top); c.fillRect(h - 4, (top + bottom) / 2 - 16, 8, 32); }
-  }
+  // 裁掉的部分變暗，並畫出兩條可拖曳的線
+  const { c, L, R, top, bottom, px } = plot, xa = px(t[a]), xb = px(t[b]), inside = v => Math.min(R, Math.max(L, v));
+  c.fillStyle = "rgba(13,17,23,.7)";
+  c.fillRect(L, top, inside(xa) - L, bottom - top); c.fillRect(inside(xb), top, R - inside(xb), bottom - top);
+  c.fillStyle = "#e6edf3";
+  for (const h of [xa, xb]) if (Math.abs(h - inside(h)) < 1) { c.fillRect(h - 1, top, 2, bottom - top); c.fillRect(h - 4, (top + bottom) / 2 - 16, 8, 32); }
   const i = drag ? -1 : pick(plot, mouseX, t);
   showTip(plot, i < 0 ? null : t[i], i < 0 ? "" : `${fmt(v[i])}\n原始 ${fmt(g[i])}\n${t[i].toFixed(2)} 秒`);
 }
@@ -247,21 +265,40 @@ $("export").onclick = () => {
   download(name.replace(/\.csv$/i, "") + "_edited.csv", out.join("\n") + "\n");
   say(`已匯出 ${out.length - 1} 筆，原始檔沒有變動`);
 };
-for (const id of ["unit", "showRaw", "zoom"]) $(id).onchange = redraw;
+for (const id of ["unit", "showRaw"]) $(id).onchange = redraw;
+$("zoomIn").onclick = () => zoomBy(0.5);
+$("zoomOut").onclick = () => zoomBy(2);
+$("zoomKept").onclick = () => { if (data) zoomTo(data.t[step.a], data.t[step.b]); };
+$("zoomAll").onclick = () => zoomTo(0, Infinity);
 
 const box = $("chart"), localX = e => e.clientX - box.getBoundingClientRect().left;
 const handleAt = x => {
-  if (!data || $("zoom").checked) return null;
+  if (!data) return null;
   const da = Math.abs(x - plot.px(data.t[step.a])), db = Math.abs(x - plot.px(data.t[step.b]));
   return Math.min(da, db) > GRAB ? null : da < db ? "a" : "b";
 };
-box.onpointerdown = e => { drag = handleAt(localX(e)); if (drag) box.setPointerCapture(e.pointerId); };
+let pan = null;                           // 拖曳空白處平移：{ x, view }
+box.onpointerdown = e => {
+  if (!data) return;
+  drag = handleAt(localX(e)) || "pan";
+  pan = { x: localX(e), view };
+  box.setPointerCapture(e.pointerId);
+};
 box.onpointermove = e => {
   mouseX = localX(e);
-  if (drag) preview(trimTo(drag, nearest(data.t, plot.toTime(mouseX))));
+  if (drag === "pan") {
+    const dt = (pan.x - mouseX) / (plot.R - plot.L) * (pan.view[1] - pan.view[0]);
+    zoomTo(pan.view[0] + dt, pan.view[1] + dt);
+  } else if (drag) preview(trimTo(drag, nearest(data.t, plot.toTime(mouseX))));
   else { box.style.cursor = handleAt(mouseX) ? "ew-resize" : ""; redraw(); }
 };
-box.onpointerup = box.onpointercancel = () => { if (drag) { drag = null; commit({ a: step.a, b: step.b }); } };
+box.onpointerup = box.onpointercancel = () => { if (drag && drag !== "pan") commit({ a: step.a, b: step.b }); drag = null; };
+box.ondblclick = () => zoomTo(0, Infinity);
+box.addEventListener("wheel", e => {
+  if (!data) return;
+  e.preventDefault();
+  zoomBy(Math.exp(e.deltaY * (e.deltaMode ? 33 : 1) * 0.002), plot.toTime(localX(e)));
+}, { passive: false });
 box.onpointerleave = () => { mouseX = null; redraw(); };
 new ResizeObserver(redraw).observe(box);
 </script>
